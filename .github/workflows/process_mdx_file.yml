@@ -1,97 +1,83 @@
 name: Process MDX Files
 
+# Moves the images of merged .mdx files to Cloudflare and opens a pull request
+# with the new links.
+#
+# Never run this on pull_request_target or on a pull request's code: it holds
+# CLOUDFLARE_API_TOKEN, and anybody can edit scripts/ in a pull request.
 on:
-  pull_request_target:
+  push:
+    branches:
+      - main
     paths:
       - '**/*.mdx'
 
+permissions: {}
+
 jobs:
   process-mdx:
+    if: github.repository == 'Natively-AI/community-content'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # push the branch with the new links
+      pull-requests: write # open the pull request
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v2
-      with:
-        fetch-depth: 0
-        ref: ${{ github.event.pull_request.head.ref }}
-        repository: ${{ github.event.pull_request.head.repo.full_name }}
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-    - name: Set up Python
-      uses: actions/setup-python@v2
-      with:
-        python-version: '3.x'
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install requests
-        pip install pillow
-        sudo apt-get install jq
+      - name: Install dependencies
+        run: |
+          python -m pip install --only-binary :all: --require-hashes -r scripts/requirements.txt
 
-    - name: Get list of changed .mdx files
-      id: changed_files
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        echo "Fetching PR details..."
-        PR_NUMBER=$(jq -r .number < "$GITHUB_EVENT_PATH")
-        REPO_FULL_NAME=$(jq -r .pull_request.base.repo.full_name < "$GITHUB_EVENT_PATH")
-        echo "PR Number: $PR_NUMBER"
-        echo "Repository: $REPO_FULL_NAME"
-        RESPONSE=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
-          "https://api.github.com/repos/$REPO_FULL_NAME/pulls/$PR_NUMBER/files")
-        echo "GitHub API response: $RESPONSE"
-        CHANGED_FILES=$(echo "$RESPONSE" | jq -r '.[] | select(.filename | endswith(".mdx")) | .filename')
-        echo "CHANGED_FILES=$CHANGED_FILES" >> $GITHUB_ENV
-        echo "Changed files: $CHANGED_FILES"
+      - name: Move images to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::warning::CLOUDFLARE_API_TOKEN is not set, so no image was moved."
+            exit 0
+          fi
+          # BEFORE is missing after a force push.
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            BEFORE="$AFTER^"
+          fi
+          list="$RUNNER_TEMP/changed_mdx"
+          git diff --name-only --no-renames --diff-filter=AM -z "$BEFORE" "$AFTER" -- '*.mdx' > "$list"
+          mapfile -d '' -t files < "$list"
+          python scripts/process_images.py "${files[@]}"
 
-    - name: Run image processing script and check for changes
-      id: run_script
-      env:
-        CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        CHANGED_FILES: ${{ env.CHANGED_FILES }}
-      run: |
-        echo "Running script"
-        if [ -z "$CHANGED_FILES" ]; then
-          echo "No .mdx files changed."
-        else
-          echo "Running script with files: $CHANGED_FILES"
-          python scripts/process_images.py $CHANGED_FILES | tee script_output.txt
-        fi
-      continue-on-error: true
-
-    - name: Set change detection flag
-      id: set_changes_flag
-      run: |
-        if grep -q "CHANGES_MADE" script_output.txt; then
-          echo "script_changes=true" >> $GITHUB_ENV
-        else
-          echo "script_changes=false" >> $GITHUB_ENV
-        fi
-
-    - name: Print changes made by the script
-      if: env.script_changes == 'true'
-      run: |
-        echo "Printing changes made by the script:"
-        git diff
-
-    - name: Commit and push changes
-      if: env.script_changes == 'true'
-      env:
-        PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
-      run: |
-        git config --global user.name 'github-actions[bot]'
-        git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-        git add .
-        git commit -m "Processed images in MDX files"
-        git push https://github-actions:${{ secrets.PAT_TOKEN }}@github.com/${{ github.event.pull_request.head.repo.full_name }} HEAD:${{ github.event.pull_request.head.ref }}
-      continue-on-error: true
-
-    - name: Debugging Upload Failure
-      if: failure()
-      run: |
-        echo "Upload failed. Debugging information:"
-        git status
-        git log -1
-        echo "End of debugging information."
+      # A push made with GITHUB_TOKEN starts no workflow. Merging the pull request
+      # does, but every link it changed is on Cloudflare by then, so that run
+      # finds nothing to change and opens no further pull request.
+      - name: Open a pull request with the new links
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: automation/cloudflare-images-${{ github.run_id }}-${{ github.run_attempt }}
+          AFTER: ${{ github.sha }}
+        run: |
+          git add --update -- '*.mdx'
+          if git diff --cached --quiet; then
+            echo "No image links changed."
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          git commit -m "chore: move images in MDX files to Cloudflare"
+          gh auth setup-git
+          git push origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" \
+            --title "chore: move images in MDX files to Cloudflare" \
+            --body "Replaces the image links of the .mdx files changed in $AFTER with their Cloudflare copies."
